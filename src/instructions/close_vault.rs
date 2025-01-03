@@ -1,48 +1,53 @@
+use arrayref::array_refs;
 use pinocchio::{
     account_info::AccountInfo, program_error::ProgramError, pubkey::Pubkey, ProgramResult,
 };
 use solana_winternitz::signature::WinternitzSignature;
 
-pub struct CloseVault;
+pub struct CloseVault {
+    signature: WinternitzSignature,
+    bump: [u8; 1],
+}
 
 impl CloseVault {
-    pub fn process(instruction_data: &[u8], accounts: &[AccountInfo]) -> ProgramResult {
-        // Assert we have exactly 2 accounts
-        let [vault, to] = accounts else {
-            return Err(ProgramError::NotEnoughAccountKeys);
-        };
-
-        // Split Bump from WinternitzSignature
-        let (bump, data) = instruction_data
-            .split_first_chunk::<1>()
-            .ok_or(ProgramError::InvalidInstructionData)?;
-
-        // Assert our data has the correct length
-        let signature_bytes: [u8; core::mem::size_of::<WinternitzSignature>()] = data
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, ProgramError> {
+        let data: [u8; core::mem::size_of::<WinternitzSignature>() + 1] = bytes
             .try_into()
             .map_err(|_| ProgramError::InvalidInstructionData)?;
 
-        // Convert instruction data to WinternitzSignature and recover its pubkey hash
-        let pubkey_hash = WinternitzSignature::from(signature_bytes)
-            .recover_pubkey(to.key())
-            .hash();
+        let (signature_bytes, bump) = array_refs![&data, 896, 1];
+
+        Ok(Self {
+            signature: WinternitzSignature::from(*signature_bytes),
+            bump: *bump,
+        })
+    }
+
+    pub fn process(self, accounts: &[AccountInfo]) -> ProgramResult {
+        // Assert we have exactly 2 accounts
+        let [vault, refund] = accounts else {
+            return Err(ProgramError::NotEnoughAccountKeys);
+        };
+
+        // Recover our pubkey hash from the signature
+        let hash = self.signature.recover_pubkey(refund.key()).hash();
 
         // Fast PDA equivalence check
-        let data = [
-            pubkey_hash.as_ref(),
-            bump,
+        if solana_nostd_sha256::hashv(&[
+            hash.as_ref(),
+            self.bump.as_ref(),
             crate::ID.as_ref(),
             b"ProgramDerivedAddress",
-        ];
-
-        if solana_nostd_sha256::hashv(&data).ne(vault.key()) {
+        ])
+        .ne(vault.key())
+        {
             return Err(ProgramError::MissingRequiredSignature);
         }
 
-        // Close Vault and refund balance to Owner
+        // Close Vault and refund balance to Refund account
         vault.realloc(0, false)?;
 
-        *to.try_borrow_mut_lamports()? += vault.lamports();
+        *refund.try_borrow_mut_lamports()? += vault.lamports();
         *vault.try_borrow_mut_lamports()? = 0;
 
         vault.assign(&Pubkey::default());
